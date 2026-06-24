@@ -1,0 +1,324 @@
+/*
+ * ESP32-S3 Wi-Fi Signal Logger for ThingSpeak
+ * Scans nearby networks, logs SSID + RSSI, uploads via HTTP GET, then sleeps.
+ * 
+ * Hardware: ESP32-S3
+ * Libraries: WiFi.h, HTTPClient.h
+ */
+
+#include <WiFi.h>
+#include <HTTPClient.h>
+
+// ==================== USER CONFIGURATION ====================
+// Replace these placeholders with your actual credentials
+const char* WIFI_SSID = "YOUR_WIFI_SSID";           // Your hotspot/network SSID
+const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";   // Your WiFi password
+const char* THINGSPEAK_WRITE_API_KEY = "YOUR_THINGSPEAK_API_KEY"; // ThingSpeak Write API Key
+
+// ThingSpeak channel settings
+const char* THINGSPEAK_SERVER = "api.thingspeak.com";
+const int THINGSPEAK_PORT = 80;
+
+// ==================== TIMING & POWER CONFIG ====================
+const unsigned long SCAN_INTERVAL_MS = 60000;      // Scan every 60 seconds (adjust as needed)
+const unsigned long WIFI_TIMEOUT_MS = 15000;       // Max 15s to connect to WiFi
+const unsigned long HTTP_TIMEOUT_MS = 10000;       // Max 10s for HTTP response
+const uint64_t DEEP_SLEEP_DURATION_US = 55e6;      // ~55 seconds deep sleep (total cycle ~60s)
+
+// ==================== GLOBALS ====================
+unsigned long lastScanTime = 0;
+int scanCount = 0;  // Track successful uploads for debugging
+
+// ==================== SETUP ====================
+void setup() {
+  // Initialize serial for debugging
+  Serial.begin(115200);
+  // Small delay to allow serial monitor to attach after deep sleep wake
+  delay(500);
+  
+  Serial.println("\n========================================");
+  Serial.println("ESP32-S3 Wi-Fi Signal Logger Starting...");
+  Serial.printf("Wake reason: %d\n", esp_sleep_get_wakeup_cause());
+  Serial.println("========================================");
+
+  // Configure WiFi in STA mode ONLY (saves power vs AP+STA)
+  WiFi.mode(WIFI_STA);
+  // Disable persistent storage of WiFi credentials to reduce flash wear
+  WiFi.persistent(false);
+  // Set lower transmit power to save battery (range: 0-20.5 dBm, default ~19.5)
+  WiFi.setTxPower(WIFI_POWER_13dBm); // 13 dBm is a good balance
+  
+  // Seed random for any future use
+  randomSeed(esp_random());
+}
+
+// ==================== MAIN LOOP ====================
+void loop() {
+  unsigned long currentMillis = millis();
+
+  // Check if it's time for a new scan cycle
+  if (currentMillis - lastScanTime >= SCAN_INTERVAL_MS || lastScanTime == 0) {
+    lastScanTime = currentMillis;
+    
+    Serial.println("\n--- Starting Scan Cycle ---");
+    
+    // Step 1: Scan for Wi-Fi networks
+    int numNetworks = scanNetworks();
+    
+    if (numNetworks > 0) {
+      // Step 2: Connect to local WiFi and upload data
+      bool connected = connectToWiFi();
+      
+      if (connected) {
+        // Step 3: Build payload and upload to ThingSpeak
+        bool uploadSuccess = uploadToThingSpeak(numNetworks);
+        
+        if (uploadSuccess) {
+          scanCount++;
+          Serial.printf("Total successful uploads: %d\n", scanCount);
+        }
+        
+        // Step 4: Disconnect WiFi to save power
+        disconnectWiFi();
+      } else {
+        Serial.println("ERROR: Failed to connect to WiFi. Skipping upload.");
+      }
+    } else {
+      Serial.println("WARNING: No networks found or scan failed.");
+    }
+    
+    Serial.println("--- Scan Cycle Complete ---\n");
+    
+    // Step 5: Enter deep sleep for power saving
+    enterDeepSleep();
+  }
+  
+  // Safety delay to prevent tight looping if timer logic fails
+  delay(100);
+}
+
+// ==================== WIFI SCANNING ====================
+int scanNetworks() {
+  Serial.println("Scanning for Wi-Fi networks...");
+  
+  // Perform async scan, then wait for completion
+  // WIFI_SCAN_RUNNING = -1, WIFI_SCAN_FAILED = -2
+  int numNetworks = WiFi.scanNetworks();
+  
+  if (numNetworks == WIFI_SCAN_FAILED) {
+    Serial.println("ERROR: WiFi scan failed!");
+    return 0;
+  }
+  
+  if (numNetworks == 0) {
+    Serial.println("No networks found.");
+    return 0;
+  }
+  
+  Serial.printf("Found %d networks:\n", numNetworks);
+  
+  // Print scan results for debugging (limit to top 10 to save serial time)
+  int printLimit = min(numNetworks, 10);
+  for (int i = 0; i < printLimit; i++) {
+    Serial.printf("  %2d: %-32s | RSSI: %3d dBm | Ch: %2d | %s\n",
+                  i + 1,
+                  WiFi.SSID(i).c_str(),
+                  WiFi.RSSI(i),
+                  WiFi.channel(i),
+                  WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "Open" : "Secured");
+  }
+  
+  return numNetworks;
+}
+
+// ==================== WIFI CONNECTION ====================
+bool connectToWiFi() {
+  Serial.printf("Connecting to WiFi: %s\n", WIFI_SSID);
+  
+  // Explicitly disconnect first to clear any stale state
+  WiFi.disconnect(true, true);  // (disconnect, eraseAP)
+  delay(100);
+  
+  // Begin connection
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  
+  // Wait for connection with timeout
+  unsigned long startAttempt = millis();
+  while (WiFi.status() != WL_CONNECTED) {
+    if (millis() - startAttempt >= WIFI_TIMEOUT_MS) {
+      Serial.println("\nERROR: WiFi connection timeout!");
+      return false;
+    }
+    Serial.print(".");
+    delay(250);  // Short delay to prevent watchdog issues
+  }
+  
+  Serial.println("\nWiFi Connected!");
+  Serial.printf("  IP Address: %s\n", WiFi.localIP().toString().c_str());
+  Serial.printf("  RSSI: %d dBm\n", WiFi.RSSI());
+  Serial.printf("  TX Power: %.1f dBm\n", WiFi.getTxPower());
+  
+  return true;
+}
+
+// ==================== THINGSPEAK UPLOAD ====================
+bool uploadToThingSpeak(int numNetworks) {
+  // ThingSpeak accepts up to 8 fields per channel
+  // We'll upload the top 8 strongest signals (by RSSI)
+  
+  // Sort networks by RSSI (strongest first) - simple bubble sort for small N
+  int indices[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+  int limit = min(numNetworks, 8);
+  
+  // Create arrays for SSID and RSSI
+  String ssids[8];
+  int rssis[8];
+  
+  for (int i = 0; i < limit; i++) {
+    ssids[i] = WiFi.SSID(i);
+    rssis[i] = WiFi.RSSI(i);
+  }
+  
+  // Sort by RSSI descending
+  for (int i = 0; i < limit - 1; i++) {
+    for (int j = i + 1; j < limit; j++) {
+      if (rssis[j] > rssis[i]) {
+        // Swap RSSI
+        int tempRssi = rssis[i];
+        rssis[i] = rssis[j];
+        rssis[j] = tempRssi;
+        // Swap SSID
+        String tempSsid = ssids[i];
+        ssids[i] = ssids[j];
+        ssids[j] = tempSsid;
+      }
+    }
+  }
+  
+  // Build HTTP GET URL
+  // Format: https://api.thingspeak.com/update?api_key=XXXX&field1=ssid1&field2=rssi1...
+  String url = "http://";
+  url += THINGSPEAK_SERVER;
+  url += "/update?api_key=";
+  url += THINGSPEAK_WRITE_API_KEY;
+  
+  // Add fields: Odd fields = SSID (as string), Even fields = RSSI
+  // ThingSpeak fields are best for numeric data, but we can encode SSID in status
+  // Alternative approach: Send strongest RSSI as primary metric, others as additional fields
+  
+  // Primary metric: Number of networks found
+  url += "&field1=";
+  url += numNetworks;
+  
+  // Strongest signal RSSI
+  if (limit > 0) {
+    url += "&field2=";
+    url += rssis[0];
+  }
+  
+  // 2nd strongest
+  if (limit > 1) {
+    url += "&field3=";
+    url += rssis[1];
+  }
+  
+  // 3rd strongest
+  if (limit > 2) {
+    url += "&field4=";
+    url += rssis[2];
+  }
+  
+  // 4th strongest
+  if (limit > 3) {
+    url += "&field5=";
+    url += rssis[3];
+  }
+  
+  // Use 'status' parameter to include SSID names (URL encoded)
+  String statusMsg = "Top:";
+  for (int i = 0; i < limit && i < 4; i++) {
+    statusMsg += " ";
+    statusMsg += ssids[i].substring(0, 10); // Truncate long SSIDs
+  }
+  url += "&status=";
+  url += urlEncode(statusMsg);
+  
+  Serial.printf("Uploading to ThingSpeak: %s\n", url.c_str());
+  
+  // Perform HTTP GET
+  HTTPClient http;
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  http.begin(url);
+  
+  int httpCode = http.GET();
+  bool success = false;
+  
+  if (httpCode > 0) {
+    String response = http.getString();
+    Serial.printf("HTTP Response code: %d\n", httpCode);
+    Serial.printf("ThingSpeak Entry ID: %s\n", response.c_str());
+    
+    if (httpCode == HTTP_CODE_OK && response.toInt() > 0) {
+      success = true;
+      Serial.println("Upload SUCCESS!");
+    } else {
+      Serial.printf("Upload failed. Response: %s\n", response.c_str());
+    }
+  } else {
+    Serial.printf("HTTP GET failed, error: %s\n", http.errorToString(httpCode).c_str());
+  }
+  
+  http.end();
+  return success;
+}
+
+// ==================== DISCONNECT WIFI ====================
+void disconnectWiFi() {
+  Serial.println("Disconnecting WiFi to save power...");
+  
+  // End WiFi connection
+  WiFi.disconnect(true, true);
+  WiFi.mode(WIFI_OFF);  // Turn off WiFi radio completely
+  
+  // Force WiFi into NULL mode (lowest power state)
+  // esp_wifi_stop() is called internally by WiFi.mode(WIFI_OFF)
+  
+  Serial.println("WiFi disconnected and radio powered down.");
+}
+
+// ==================== DEEP SLEEP ====================
+void enterDeepSleep() {
+  Serial.println("Entering deep sleep for power saving...");
+  Serial.flush();  // Ensure all serial output is sent before sleep
+  
+  // Configure deep sleep timer
+  // ESP32-S3 supports timer wake up source
+  esp_sleep_enable_timer_wakeup(DEEP_SLEEP_DURATION_US);
+  
+  // Optional: Configure GPIO wake up if you add a button later
+  // esp_sleep_enable_ext0_wakeup(GPIO_NUM_0, 0); // Wake on BOOT button press
+  
+  // Enter deep sleep - CPU stops, RAM retained (or use esp_deep_sleep_start())
+  esp_deep_sleep_start();
+  
+  // Code never reaches here - device resets on wake
+}
+
+// ==================== UTILITY: URL ENCODE ====================
+String urlEncode(String str) {
+  String encoded = "";
+  char c;
+  for (int i = 0; i < str.length(); i++) {
+    c = str.charAt(i);
+    if (c == ' ') {
+      encoded += "+";
+    } else if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+      encoded += c;
+    } else {
+      encoded += "%";
+      encoded += String(c, HEX);
+      encoded.toUpperCase(); // Ensure uppercase hex
+    }
+  }
+  return encoded;
+}
